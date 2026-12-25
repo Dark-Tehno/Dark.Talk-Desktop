@@ -2,7 +2,7 @@ import type { Chat, Message, WsEventMsg, WsState } from '../shared/types';
 import * as api from './api';
 import { S, myId, nav } from './state';
 import { avatar, confirmDialog, contextMenu, h, icon, textInput, toast } from './ui';
-import { chatPreview, chatTitle, debounce, formatChatListTime, messagePreview, t } from './util';
+import { chatPreview, chatTitle, debounce, formatChatListTime, t } from './util';
 
 type Filter = 'all' | 'direct' | 'group' | 'unread';
 
@@ -13,6 +13,9 @@ export interface Sidebar {
   setConnState(state: WsState): void;
   handleEvent(e: WsEventMsg, openChatId: number | null): void;
   unreadTotal(): number;
+  setBotAccess(allowed: boolean): void;
+  removeUnavailable(id: number): Promise<void>;
+  allowChat(id: number): void;
   stop(): void;
 }
 
@@ -26,11 +29,21 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
   let lastState: WsState = 'connecting';
   let serverOk = false; // the list below came from (or was confirmed by) the server
   let saveTimer = 0;
+  let botAccess = S.botTestingAllowed;
+  const unavailableChatIds = new Set<number>();
 
   const conn = h('span', { class: 'conn ok' });
   const list = h('div', { class: 'chat-list' });
   const search = textInput({ placeholder: t('searchChats') });
   const filtersEl = h('div', { class: 'filters' });
+  const botButton = h('button', { class: 'icon-btn', title: t('newBot'), type: 'button', hidden: !botAccess, onclick: () => void import('./dialogs').then((m) => m.openStartBotDialog()) }, icon('smart_toy', 20));
+  const manageBotsButton = h('button', {
+    class: 'icon-btn',
+    title: t('manageBots'),
+    type: 'button',
+    hidden: !botAccess,
+    onclick: () => void window.dt.openExternal(new URL('chat/bots/', S.settings.httpBase).toString()),
+  }, icon('open_in_new', 20));
 
   const head = h(
     'div',
@@ -40,6 +53,8 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
     conn,
     h('button', { class: 'icon-btn', title: t('newGroup'), type: 'button', onclick: () => void import('./dialogs').then((m) => m.openNewGroupDialog()) }, icon('group', 20)),
     h('button', { class: 'icon-btn', title: t('newDirect'), type: 'button', onclick: () => void import('./dialogs').then((m) => m.openNewDirectDialog()) }, icon('edit', 20)),
+    botButton,
+    manageBotsButton,
     h('button', { class: 'icon-btn', title: t('settings'), type: 'button', onclick: () => nav.openSettings() }, icon('settings', 20)),
   );
 
@@ -61,7 +76,8 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
   const visible = (): Chat[] => {
     const q = query.trim().toLowerCase();
     return chats.filter((c) => {
-      if (filter === 'direct' && c.chat_type === 'group') return false;
+      if (c.chat_type === 'bot' && !botAccess) return false;
+      if (filter === 'direct' && c.chat_type !== 'direct') return false;
       if (filter === 'group' && c.chat_type !== 'group') return false;
       if (filter === 'unread' && !(c.unread_count && c.unread_count > 0)) return false;
       if (!q) return true;
@@ -74,9 +90,13 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
   const confirmDeleteOrLeave = async (c: Chat): Promise<void> => {
     const title = chatTitle(c, myId());
     const isGroup = c.chat_type === 'group';
-    const ok = await confirmDialog(t(isGroup ? 'confirmLeave' : 'confirmDeleteChat', title), t(isGroup ? 'leaveGroup' : 'delete'));
+    const isBot = c.chat_type === 'bot' && !!c.bot?.bot_id;
+    const ok = await confirmDialog(
+      isBot ? t('confirmStopBot', title) : t(isGroup ? 'confirmLeave' : 'confirmDeleteChat', title),
+      t(isBot ? 'stopBot' : isGroup ? 'leaveGroup' : 'delete'),
+    );
     if (!ok) return;
-    const r = isGroup ? await api.leaveOrRemove(c.id, myId()) : await api.deleteChat(c.id);
+    const r = isBot ? await api.stopBot(c.bot!.bot_id) : isGroup ? await api.leaveOrRemove(c.id, myId()) : await api.deleteChat(c.id);
     if (!r.ok) {
       toast(r.message, 'error');
       return;
@@ -90,13 +110,13 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
   const item = (c: Chat): HTMLElement => {
     const title = chatTitle(c, myId());
     const other = c.participants?.find((p) => p.user?.id !== myId())?.user;
-    const av = c.chat_type === 'group' ? c.avatar : other?.avatar;
+    const av = c.chat_type === 'bot' ? c.bot?.avatar : c.chat_type === 'group' ? c.avatar : other?.avatar;
     const unread = c.unread_count ?? 0;
     const when = c.last_message?.created_at ?? c.updated_at;
     const row = h(
       'div',
       { class: 'chat-item' + (c.id === activeId ? ' active' : ''), dataset: { id: String(c.id) }, onclick: () => nav.openChat(c.id, title) },
-      avatar(av, title, 48, c.chat_type === 'group' ? null : other?.is_online),
+      avatar(av, title, 48, c.chat_type === 'group' || c.chat_type === 'bot' ? null : other?.is_online),
       h(
         'div',
         { class: 'grow' },
@@ -107,7 +127,7 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
     row.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
       contextMenu(ev.clientX, ev.clientY, [
-        { label: c.chat_type === 'group' ? t('leaveGroup') : t('deleteChat'), icon: c.chat_type === 'group' ? 'logout' : 'delete', danger: true, onClick: () => void confirmDeleteOrLeave(c) },
+        { label: c.chat_type === 'bot' ? t('stopBot') : c.chat_type === 'group' ? t('leaveGroup') : t('deleteChat'), icon: c.chat_type === 'bot' || c.chat_type === 'group' ? 'logout' : 'delete', danger: true, onClick: () => void confirmDeleteOrLeave(c) },
       ]);
     });
     return row;
@@ -134,7 +154,7 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
     if (v.length === 0) {
       list.replaceChildren(
         chats.length === 0
-          ? h('div', { class: 'empty' }, h('div', { class: 'strong' }, t('noChats')), h('div', { class: 'small' }, t('noChatsHint')))
+          ? h('div', { class: 'empty' }, h('div', { class: 'strong' }, t('noChats')), h('div', { class: 'small' }, t(botAccess ? 'noChatsHint' : 'noChatsHintNoBots')))
           : h('div', { class: 'empty' }, t('noMatch')),
       );
       return;
@@ -144,12 +164,22 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
 
   const notifyUnread = (): void => onUnreadChange(unreadTotal());
 
+  const removeUnavailableChat = async (id: number): Promise<void> => {
+    unavailableChatIds.add(id);
+    chats = chats.filter((chat) => chat.id !== id);
+    await window.dt.cache.removeChat(id);
+    if (activeId === id) nav.closeRoom();
+    render();
+    notifyUnread();
+  };
+
   const reload = async (): Promise<void> => {
     // Show the saved list immediately, the server answer replaces it (or the saved list stays when offline).
     if (!loaded && chats.length === 0) {
       const saved = await window.dt.cache.chats();
       if (saved.length && chats.length === 0) {
-        chats = saved;
+        chats = saved.filter((chat) => !unavailableChatIds.has(chat.id) && (botAccess || chat.chat_type !== 'bot'));
+        if (!botAccess && chats.length !== saved.length) void window.dt.cache.saveChats(chats);
         sortChats();
         loaded = true;
         render();
@@ -165,7 +195,8 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
     }
     serverOk = true;
     loadError = null;
-    chats = r.data;
+    chats = r.data.filter((chat) => !unavailableChatIds.has(chat.id) && (botAccess || chat.chat_type !== 'bot'));
+    if (activeId != null && !chats.some((chat) => chat.id === activeId)) nav.closeRoom();
     sortChats();
     render();
     notifyUnread();
@@ -175,6 +206,10 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
   /** The list preview must show the newest message that still exists, not "message deleted". */
   const fixDeletedPreview = async (c: Chat): Promise<void> => {
     const r = await api.getMessages(c.id, 20);
+    if (!r.ok && r.status === 404) {
+      await removeUnavailableChat(c.id);
+      return;
+    }
     if (!r.ok) return;
     const live = (r.data.messages ?? []).filter((m) => !m.is_deleted);
     c.last_message = live.length ? live[live.length - 1] : null;
@@ -203,26 +238,10 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
     }
     if (m.sender?.id !== myId() && m.chat_id !== openChatId) {
       c.unread_count = (c.unread_count ?? 0) + 1;
-      notify(c, m);
     }
     sortChats();
     render();
     notifyUnread();
-  };
-
-  const notify = (c: Chat, m: Message): void => {
-    if (document.hasFocus() || !('Notification' in window)) return;
-    try {
-      if (Notification.permission === 'default') void Notification.requestPermission();
-      if (Notification.permission !== 'granted') return;
-      const n = new Notification(chatTitle(c, myId()), { body: `${c.chat_type === 'group' && m.sender ? m.sender.username + ': ' : ''}${messagePreview(m)}`, silent: false });
-      n.onclick = () => {
-        window.focus();
-        nav.openChat(c.id, chatTitle(c, myId()));
-      };
-    } catch {
-      /* notifications are best effort */
-    }
   };
 
   return {
@@ -230,6 +249,25 @@ export function buildSidebar(onUnreadChange: (n: number) => void): Sidebar {
     reload,
     unreadTotal,
     stop: () => {},
+    removeUnavailable: removeUnavailableChat,
+    allowChat(id) {
+      unavailableChatIds.delete(id);
+    },
+    setBotAccess(allowed) {
+      botAccess = allowed;
+      botButton.hidden = !allowed;
+      manageBotsButton.hidden = !allowed;
+      if (!allowed) {
+        const botChats = chats.filter((chat) => chat.chat_type === 'bot');
+        chats = chats.filter((chat) => chat.chat_type !== 'bot');
+        for (const chat of botChats) void window.dt.cache.removeChat(chat.id);
+        if (botChats.some((chat) => chat.id === activeId)) nav.closeRoom();
+        render();
+        notifyUnread();
+      } else {
+        void reload();
+      }
+    },
     setActive(id) {
       activeId = id;
       if (id != null) {

@@ -29,6 +29,12 @@ const api: DtApi = {
   onWsEvent: (cb) => listen<WsEventMsg>('ws:event', cb),
   onWsState: (cb) => listen<{ scope: WsScope; state: WsState }>('ws:state', (p) => cb(p.scope, p.state)),
   onAuthCleared: (cb) => listen<void>('auth:cleared', () => cb()),
+  notifications: {
+    onOpenChat: (cb) => listen<number>('notification:open-chat', cb),
+  },
+  background: {
+    enable: () => ipcRenderer.invoke('background:enable'),
+  },
   saveFile: (url, name) => ipcRenderer.invoke('file:save', url, name),
   cache: {
     me: () => ipcRenderer.invoke('cache:me'),
@@ -37,6 +43,7 @@ const api: DtApi = {
     saveChats: (c) => ipcRenderer.invoke('cache:saveChats', c),
     messages: (id) => ipcRenderer.invoke('cache:messages', id),
     saveMessages: (id, m) => ipcRenderer.invoke('cache:saveMessages', id, m),
+    removeChat: (id) => ipcRenderer.invoke('cache:removeChat', id),
     sizes: () => ipcRenderer.invoke('cache:sizes'),
     clearData: () => ipcRenderer.invoke('cache:clearData'),
     clearMedia: () => ipcRenderer.invoke('cache:clearMedia'),

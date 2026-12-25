@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="notification.css" />
+  </head>
+  <body>
+    <main id="card">
+      <header>
+        <button id="open-chat" type="button" aria-label="Open chat">
+          <strong id="chat-title"></strong>
+          <span id="sender"></span>
+        </button>
+        <button id="dismiss" type="button" aria-label="Close">×</button>
+      </header>
+      <p id="preview"></p>
+      <form id="reply-form">
+        <input id="reply-text" maxlength="4096" autocomplete="off" />
+        <button id="reply" type="submit"></button>
+      </form>
+      <button id="mark-read" type="button"></button>
+      <p id="error" role="alert"></p>
+    </main>
+    <script src="notification.js"></script>
+  </body>
+</html>

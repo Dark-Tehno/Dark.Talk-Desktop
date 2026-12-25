@@ -5,8 +5,8 @@ import { call, mountCallUi } from './call';
 import { RoomView } from './room';
 import { applyThemeVars, openSettings } from './settings';
 import { S, nav } from './state';
-import { h, icon, toast } from './ui';
-import { setLanguage, t } from './util';
+import { btn, h, icon, toast } from './ui';
+import { chatTitle, setLanguage, t } from './util';
 
 const root = document.getElementById('app') as HTMLElement;
 
@@ -14,6 +14,10 @@ let sidebar: Sidebar | null = null;
 let room: RoomView | null = null;
 let main: HTMLElement | null = null;
 let openChatId: number | null = null;
+let backgroundPrompt: HTMLElement | null = null;
+let backgroundPromptDismissed = false;
+let pendingNotificationChatId: number | null = null;
+let shellReady = false;
 let unsubs: (() => void)[] = [];
 let unmountCall: (() => void) | null = null;
 
@@ -22,6 +26,7 @@ function placeholder(): HTMLElement {
 }
 
 function teardownShell(): void {
+  shellReady = false;
   for (const u of unsubs) u();
   unsubs = [];
   sidebar?.stop();
@@ -38,6 +43,7 @@ function teardownShell(): void {
 
 function showAuth(): void {
   teardownShell();
+  S.botTestingAllowed = false;
   root.replaceChildren(buildAuthView(() => void showShell()));
 }
 
@@ -49,6 +55,7 @@ function catchUp(): void {
 
 async function showShell(): Promise<void> {
   teardownShell();
+  S.botTestingAllowed = false;
   if (!S.me) {
     const p = await api.getProfile();
     if (p.ok) {
@@ -59,10 +66,12 @@ async function showShell(): Promise<void> {
   }
   if (S.me?.language) setLanguage(S.me.language);
 
+  await api.refreshBotAccess();
   sidebar = buildSidebar((n) => {
     document.title = n > 0 ? `(${n}) Dark.Talk` : 'Dark.Talk';
   });
-  main = h('div', { class: 'main' }, placeholder());
+  backgroundPrompt = !S.settings.backgroundEnabled && !backgroundPromptDismissed ? makeBackgroundPrompt() : null;
+  main = h('div', { class: 'main' }, backgroundPrompt, placeholder());
   root.replaceChildren(h('div', { class: 'shell' }, sidebar.el, main));
 
   unsubs.push(
@@ -103,10 +112,66 @@ async function showShell(): Promise<void> {
   unsubs.push(() => (window.removeEventListener('focus', onFocus), window.removeEventListener('online', onOnline)));
   await window.dt.ws.connectChats();
   await sidebar.reload();
+  shellReady = true;
+  await openPendingNotificationChat();
 }
+
+function makeBackgroundPrompt(): HTMLElement {
+  const message = h('div', { class: 'grow' },
+    h('div', { class: 'strong' }, t('backgroundPromptTitle')),
+    h('div', { class: 'small muted' }, t('backgroundPromptText')),
+  );
+  const error = h('div', { class: 'small background-prompt-error', style: { color: 'var(--error)' } });
+  const prompt = h('div', { class: 'background-prompt' },
+    message,
+    btn(t('enableBackground'), async () => {
+      const result = await window.dt.background.enable();
+      if (!result.ok) {
+        error.textContent = result.error ?? t('backgroundEnableFailed');
+        return;
+      }
+      S.settings = await window.dt.settings.get();
+      backgroundPromptDismissed = true;
+      prompt.remove();
+      backgroundPrompt = null;
+    }),
+    h('button', {
+      class: 'icon-btn',
+      type: 'button',
+      title: t('close'),
+      onclick: () => {
+        backgroundPromptDismissed = true;
+        prompt.remove();
+        backgroundPrompt = null;
+      },
+    }, icon('close', 18)),
+    error,
+  );
+  return prompt;
+}
+
+async function openPendingNotificationChat(): Promise<void> {
+  if (!shellReady || pendingNotificationChatId === null) return;
+  const chatId = pendingNotificationChatId;
+  pendingNotificationChatId = null;
+  const chats = await window.dt.cache.chats();
+  const chat = chats.find((item) => item.id === chatId);
+  const title = chat
+    ? chatTitle(chat, S.settings.userId)
+    : /^en/i.test(S.settings.userLanguage) ? `Chat #${chatId}` : `Чат #${chatId}`;
+  openChat(chatId, title);
+}
+
+window.dt.notifications.onOpenChat((chatId) => {
+  pendingNotificationChatId = chatId;
+  void openPendingNotificationChat();
+});
 
 function openChat(chatId: number, title: string): void {
   if (!main || !sidebar) return;
+  backgroundPromptDismissed = true;
+  backgroundPrompt?.remove();
+  backgroundPrompt = null;
   if (room && openChatId === chatId) {
     room.focusInput();
     return;
@@ -144,6 +209,14 @@ nav.rebuild = () => {
   });
 };
 nav.signedOut = () => showAuth();
+nav.botAccessChanged = () => {
+  sidebar?.setBotAccess(S.botTestingAllowed);
+  if (!S.botTestingAllowed && room?.chatType === 'bot') void room.removeUnavailableChat();
+};
+nav.chatUnavailable = async (chatId) => {
+  await sidebar?.removeUnavailable(chatId);
+};
+nav.chatAvailable = (chatId) => sidebar?.allowChat(chatId);
 
 async function boot(): Promise<void> {
   S.settings = await window.dt.settings.get();
@@ -151,6 +224,7 @@ async function boot(): Promise<void> {
   applyThemeVars(S.settings.appTheme);
   window.dt.onAuthCleared(() => {
     S.me = null;
+    S.botTestingAllowed = false;
     void window.dt.settings.get().then((s) => {
       S.settings = s;
       showAuth();

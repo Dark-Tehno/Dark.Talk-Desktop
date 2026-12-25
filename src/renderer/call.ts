@@ -1,4 +1,4 @@
-import type { ActiveCallInfo, ScreenSource, User, WsEventMsg, WsState } from '../shared/types';
+import type { ActiveCallInfo, Bot, ScreenSource, User, WsEventMsg, WsState } from '../shared/types';
 import * as api from './api';
 import { S, myId } from './state';
 import { avatar, h, icon, openModal, toast } from './ui';
@@ -1291,6 +1291,18 @@ export function startCallFromChat(chatId: number, other: User | null, video: boo
     return;
   }
   void call.start(chatId, { id: other.id, username: other.username, avatar: other.avatar }, video);
+}
+
+/**
+ * Starts a voice call with a bot from its chat. Bots take audio calls only (WebSocket-mode bots); in signaling a bot is addressed
+ * by the negative id -bot.id, so it never collides with a user id.
+ */
+export function startBotCallFromChat(chatId: number, bot: Bot): void {
+  if (call.busy) {
+    toast(callEndReasonText('already_in_call'), 'error');
+    return;
+  }
+  void call.start(chatId, { id: -bot.id, username: bot.name, avatar: bot.avatar }, false);
 }
 
 /** Starts a group call from a group chat. */

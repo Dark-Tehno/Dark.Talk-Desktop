@@ -103,6 +103,13 @@ export class DataCache {
     this.schedule();
   }
 
+  removeChat(chatId: number): void {
+    const d = this.d();
+    d.chats = d.chats.filter((chat) => chat.id !== chatId);
+    delete d.messages[String(chatId)];
+    this.schedule();
+  }
+
   // ---- messages
 
   getMessages(chatId: number): Message[] {
@@ -147,6 +154,15 @@ export class DataCache {
       case 'message_read': {
         const list = d.messages[String(ev.chat_id)];
         if (!list) return;
+        const botId = Number(ev.bot_id);
+        if (Number.isFinite(botId) && botId > 0) {
+          for (const m of list) {
+            if (m.id <= Number(ev.message_id) && !(m.bot_read_by ?? []).some((read) => read.bot_id === botId)) {
+              m.bot_read_by = [...(m.bot_read_by ?? []), { bot_id: botId }];
+            }
+          }
+          break;
+        }
         const uid = Number(ev.user_id);
         for (const m of list) if (m.id <= Number(ev.message_id) && !(m.read_by ?? []).includes(uid)) m.read_by = [...(m.read_by ?? []), uid];
         break;

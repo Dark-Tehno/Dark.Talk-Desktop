@@ -67,6 +67,7 @@ input, textarea, button { font: inherit; color: inherit; }
 .btn.busy::after { content: ''; position: absolute; width: 16px; height: 16px; border: 2px solid #fff; border-right-color: transparent; border-radius: 50%; animation: spin 0.7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .icon-btn { width: 38px; height: 38px; border: 0; background: transparent; border-radius: 50%; cursor: pointer; color: var(--text2); display: inline-flex; align-items: center; justify-content: center; }
+.icon-btn[hidden] { display: none; }
 .icon-btn:hover { background: var(--glass-strong); color: var(--text); }
 .icon-btn.danger:hover { color: var(--error); }
 .icon-btn.accent { background: var(--accent); color: var(--on-accent); }
@@ -134,6 +135,19 @@ a.link { color: var(--accent); text-decoration: underline; cursor: pointer; }
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .placeholder { margin: auto; text-align: center; color: var(--text2); }
 .placeholder .big-icon { width: 80px; height: 80px; margin-bottom: 12px; }
+.background-prompt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 14px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--glass);
+}
+.background-prompt .small { margin-top: 3px; }
+.background-prompt-error { flex-basis: 100%; }
 
 /* ---------- room ---------- */
 .room { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }

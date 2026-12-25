@@ -127,6 +127,7 @@ export function toPublic(store: Store): PublicSettings {
     appTheme: store.appTheme,
     reactionEmojis: store.reactionEmojis,
     mediaCacheLimitMb: store.mediaCacheLimitMb,
+    backgroundEnabled: store.backgroundEnabled,
     isLoggedIn: !!store.token,
     httpBase: httpBase(store),
     version: app.getVersion(),

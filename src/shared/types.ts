@@ -55,6 +55,21 @@ export interface Participant {
   left_at?: string | null;
 }
 
+export interface Bot {
+  id: number;
+  bot_id: string;
+  name: string;
+  type?: 'bot';
+  description?: string | null;
+  avatar?: string | null;
+  web_app_url?: string | null;
+}
+
+export interface BotMessageRead {
+  bot_id: number;
+  read_at?: string | null;
+}
+
 export interface Reaction {
   id?: number | null;
   user_id?: number | null;
@@ -66,6 +81,7 @@ export interface Message {
   id: number;
   chat_id: number;
   sender?: User | null;
+  sender_bot?: Bot | null;
   reply_to?: number | null;
   reply_deleted?: boolean;
   message_type?: string;
@@ -80,15 +96,18 @@ export interface Message {
   updated_at?: string | null;
   reactions?: Reaction[];
   read_by?: number[];
+  bot_read_by?: BotMessageRead[];
   client_message_id?: string | null;
 }
 
 export interface Chat {
   id: number;
-  chat_type: string; // "direct" | "group"
+  chat_type: string; // "direct" | "group" | "bot"
   title?: string | null;
   description?: string | null;
   avatar?: string | null;
+  bot?: Bot | null;
+  bots?: Bot[];
   created_by?: User | null;
   created_at?: string | null;
   updated_at?: string | null;
@@ -137,6 +156,7 @@ export interface PublicSettings {
   appTheme: string;
   reactionEmojis: string;
   mediaCacheLimitMb: number;
+  backgroundEnabled: boolean;
   isLoggedIn: boolean;
   httpBase: string;
   version: string;
@@ -172,6 +192,43 @@ export interface ApiResponse {
   data: unknown;
   raw?: string;
   networkError?: string;
+}
+
+export interface NotificationPayload {
+  id: string;
+  chatId: number;
+  messageId: number;
+  language: 'ru' | 'en';
+  title: string;
+  sender: string;
+  preview: string;
+  labels: {
+    reply: string;
+    markRead: string;
+    placeholder: string;
+    close: string;
+    sending: string;
+  };
+}
+
+export interface NotificationActionPayload {
+  id: string;
+  chatId: number;
+  messageId: number;
+}
+
+export interface BackgroundActionResult {
+  ok: boolean;
+  error?: string;
+}
+
+export interface NotificationWindowApi {
+  onMessage(cb: (payload: NotificationPayload) => void): () => void;
+  reply(payload: NotificationActionPayload & { text: string }): Promise<BackgroundActionResult>;
+  markRead(payload: NotificationActionPayload): Promise<BackgroundActionResult>;
+  openChat(payload: NotificationActionPayload): Promise<BackgroundActionResult>;
+  dismiss(): Promise<void>;
+  setPaused(paused: boolean): void;
 }
 
 export interface ScreenSource {
@@ -220,6 +277,12 @@ export interface DtApi {
   onWsEvent(cb: (e: WsEventMsg) => void): () => void;
   onWsState(cb: (scope: WsScope, state: WsState) => void): () => void;
   onAuthCleared(cb: () => void): () => void;
+  notifications: {
+    onOpenChat(cb: (chatId: number) => void): () => void;
+  };
+  background: {
+    enable(): Promise<BackgroundActionResult>;
+  };
   saveFile(url: string, name: string): Promise<{ ok: boolean; path?: string; error?: string }>;
   cache: {
     me(): Promise<User | null>;
@@ -228,6 +291,7 @@ export interface DtApi {
     saveChats(chats: Chat[]): Promise<void>;
     messages(chatId: number): Promise<Message[]>;
     saveMessages(chatId: number, messages: Message[]): Promise<void>;
+    removeChat(chatId: number): Promise<void>;
     sizes(): Promise<{ data: number; media: number }>;
     clearData(): Promise<void>;
     clearMedia(): Promise<void>;
@@ -244,5 +308,6 @@ export interface DtApi {
 declare global {
   interface Window {
     dt: DtApi;
+    dtNotifications: NotificationWindowApi;
   }
 }

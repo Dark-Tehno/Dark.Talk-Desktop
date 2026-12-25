@@ -5,6 +5,7 @@ import { bindMyId } from './util';
 export const S = {
   settings: null as unknown as PublicSettings,
   me: null as User | null,
+  botTestingAllowed: false,
 };
 
 export function myId(): number {
@@ -20,6 +21,9 @@ export const nav = {
   rebuild: (): void => {},
   applyTheme: (_name: string): void => {},
   signedOut: (): void => {},
+  botAccessChanged: (): void => {},
+  chatUnavailable: async (_chatId: number): Promise<void> => {},
+  chatAvailable: (_chatId: number): void => {},
 };
 
 bindMyId(myId);

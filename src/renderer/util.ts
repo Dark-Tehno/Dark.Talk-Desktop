@@ -48,9 +48,14 @@ const D = {
   groups: ['Группы', 'Groups'],
   unread: ['Непрочитанные', 'Unread'],
   noChats: ['Пока нет чатов', 'No conversations yet'],
-  noChatsHint: ['Нажмите на карандаш, чтобы найти пользователя и начать чат.', 'Press the pencil button to find a user and start a chat.'],
+  noChatsHint: ['Нажмите на карандаш, чтобы найти пользователя, или на значок бота, чтобы запустить бота.', 'Press the pencil to find a user or the bot icon to start a bot.'],
+  noChatsHintNoBots: ['Нажмите на карандаш, чтобы найти пользователя и начать чат.', 'Press the pencil to find a user and start a chat.'],
   noMatch: ['Ничего не найдено', 'No matching chats found'],
   selectChat: ['Выберите чат, чтобы начать общение', 'Select a chat to start messaging'],
+  backgroundPromptTitle: ['Получайте сообщения, даже когда окно закрыто', 'Keep receiving messages when the window is closed'],
+  backgroundPromptText: ['Включите фоновый режим: Dark.Talk останется в трее и будет запускаться вместе с Windows.', 'Enable background mode: Dark.Talk stays in the tray and starts with Windows.'],
+  enableBackground: ['Включить', 'Enable'],
+  backgroundEnableFailed: ['Не удалось включить фоновый режим', 'Could not enable background mode'],
   noMessages: ['Сообщений пока нет. Скажите привет!', 'No messages yet. Say hello!'],
   typing: ['печатает…', 'typing…'],
   online: ['в сети', 'online'],
@@ -81,6 +86,21 @@ const D = {
   searchUsers: ['Поиск пользователей', 'Search users'],
   searchUsersHint: ['Введите имя пользователя…', 'Type a username…'],
   startChat: ['Начать чат', 'Start Chat'],
+  bots: ['Боты', 'Bots'],
+  newBot: ['Новый бот', 'New Bot'],
+  manageBots: ['Управление ботами', 'Manage bots'],
+  botId: ['ID бота', 'Bot ID'],
+  botIdHint: ['например, helperbot', 'e.g. helperbot'],
+  botIdHelp: ['Введите bot_id бота, полученный от его владельца.', 'Enter the bot bot_id provided by its owner.'],
+  botIdRequired: ['Введите ID бота', 'Enter a bot ID'],
+  addBot: ['Добавить бота', 'Add Bot'],
+  addBotHelp: ['Сначала запустите бота в личном чате. Для отправки сообщений в группу каждый её участник должен запустить этого бота.', 'Start the bot in a private chat first. Every group member must have started this bot before it can send messages to the group.'],
+  groupBots: ['Боты группы', 'Group bots'],
+  removeBot: ['Убрать бота из группы', 'Remove bot from group'],
+  startBot: ['Запустить бота', 'Start Bot'],
+  stopBot: ['Остановить бота', 'Stop Bot'],
+  confirmStopBot: ['Остановить бота «{0}»?', 'Stop bot "{0}"?'],
+  openBotWebApp: ['Открыть WebApp', 'Open WebApp'],
   groupTitle: ['Название группы', 'Group title'],
   description: ['Описание (необязательно)', 'Description (optional)'],
   participants: ['Участники', 'Participants'],
@@ -411,18 +431,20 @@ export function messagePreview(m: Message): string {
 }
 
 export function chatTitle(chat: Chat, myId: number): string {
+  if (chat.chat_type === 'bot') return chat.bot?.name || chat.title || `Bot chat #${chat.id}`;
   const other = chat.participants?.find((p) => p.user?.id !== myId)?.user;
   return chat.chat_type === 'group' ? chat.title || `Group #${chat.id}` : other?.username || chat.title || `Chat #${chat.id}`;
 }
 
 export function chatPreview(chat: Chat, myId: number): string {
   const isGroup = chat.chat_type === 'group';
-  const fallback = chat.description?.trim() || (isGroup ? '' : '');
+  const fallback = chat.description?.trim() || '';
   const msg = chat.last_message;
   if (!msg) return fallback;
   let prefix = '';
   if (msg.sender?.id != null && msg.sender.id === myId) prefix = `${t('you')}: `;
   else if (isGroup && msg.sender?.username) prefix = `${msg.sender.username}: `;
+  else if (chat.chat_type === 'bot' && msg.sender_bot?.name) prefix = `${msg.sender_bot.name}: `;
   if (msg.is_deleted) return t('messageDeleted');
   const body = messagePreview(msg);
   return body ? prefix + body : fallback;

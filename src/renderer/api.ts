@@ -2,6 +2,7 @@ import type {
   ApiRequest,
   AuthResponse,
   ActiveCallInfo,
+  Bot,
   Chat,
   Device,
   LoginHistoryItem,
@@ -10,7 +11,7 @@ import type {
   Reaction,
   User,
 } from '../shared/types';
-import { S } from './state';
+import { nav, S } from './state';
 import { parseServerError } from './util';
 
 export type Result<T> = { ok: true; data: T; status: number } | { ok: false; message: string; status: number };
@@ -19,11 +20,40 @@ export async function call<T = any>(req: ApiRequest, fallback: string): Promise<
   const r = await window.dt.api(req);
   if (r.networkError) return { ok: false, message: r.networkError, status: 0 };
   if (r.ok) return { ok: true, data: r.data as T, status: r.status };
+  if (r.status === 403 && S.botTestingAllowed && isBotFeatureRequest(req.path)) {
+    void refreshBotAccess();
+  }
   return { ok: false, message: parseServerError(r.raw) ?? `${fallback}: ${r.status}`, status: r.status };
 }
 
 const A = 'account/api/';
 const C = 'chat/api/';
+let botAccessRequest: Promise<boolean> | null = null;
+
+function isBotFeatureRequest(path: string): boolean {
+  const cleanPath = path.replace(/^\/+/, '');
+  return (cleanPath.startsWith(`${C}bots/`) && cleanPath !== `${C}bots/`) || new RegExp(`^${C}chats/\\d+/bots(?:/|$)`).test(cleanPath);
+}
+
+export function refreshBotAccess(): Promise<boolean> {
+  if (botAccessRequest) return botAccessRequest;
+  botAccessRequest = call<{ bots?: Bot[] }>({ method: 'GET', path: `${C}bots/` }, 'Failed to check bot access')
+    .then((r) => {
+      if (r.ok) S.botTestingAllowed = true;
+      else if (r.status === 403) S.botTestingAllowed = false;
+      else console.warn('Unable to check bot access:', r.message);
+      nav.botAccessChanged();
+      window.dispatchEvent(new Event('dt-bot-access-changed'));
+      return S.botTestingAllowed;
+    })
+    .finally(() => {
+      botAccessRequest = null;
+    });
+  return botAccessRequest;
+}
+
+export const searchUsers = (username: string) =>
+  call<{ users: User[]; bots?: Bot[] }>({ method: 'GET', path: `${A}users/search/`, query: { username } }, 'Search failed');
 
 // ---------------- auth ----------------
 
@@ -90,7 +120,6 @@ export const set2fa = (enabled: boolean) => call<{ two_factor_enabled: boolean }
 export const getDevices = () => call<{ devices: Device[] }>({ method: 'GET', path: `${A}devices/` }, 'Failed to load devices');
 export const deleteDevice = (deviceId: string) => call<unknown>({ method: 'DELETE', path: `${A}devices/${encodeURIComponent(deviceId)}/` }, 'Failed to remove device');
 export const getLoginHistory = () => call<{ login_history: LoginHistoryItem[] }>({ method: 'GET', path: `${A}login-history/` }, 'Failed to load history');
-export const searchUsers = (username: string) => call<{ users: User[] }>({ method: 'GET', path: `${A}users/search/`, query: { username } }, 'Search failed');
 export const getIceServers = () => call<{ ice_servers?: any[]; iceServers?: any[] }>({ method: 'GET', path: 'call/api/ice-servers/' }, 'ICE servers');
 export const getActiveCall = (chatId: number) =>
   call<ActiveCallInfo>({ method: 'GET', path: 'call/api/active/', query: { chat_id: chatId } }, 'Active call');
@@ -101,6 +130,7 @@ export async function getChats(): Promise<Result<Chat[]>> {
   const r = await call<{ chats: Chat[] }>({ method: 'GET', path: `${C}chats/` }, 'Failed to load chats');
   if (!r.ok) return r;
   const chats = r.data.chats ?? [];
+  const unavailable = new Set<number>();
   // List responses may lack last_message – fetch the newest one (max 6 requests in parallel, like Android).
   const need = chats.filter((c) => !c.last_message && c.last_message_id);
   let i = 0;
@@ -109,9 +139,14 @@ export async function getChats(): Promise<Result<Chat[]>> {
       const c = need[i++];
       const m = await getMessages(c.id, 1);
       if (m.ok) c.last_message = m.data.messages[m.data.messages.length - 1] ?? null;
+      else if (m.status === 404) unavailable.add(c.id);
     }
   };
   await Promise.all(Array.from({ length: Math.min(6, need.length) }, worker));
+  if (unavailable.size) {
+    await Promise.all([...unavailable].map((id) => nav.chatUnavailable(id)));
+    for (let i = chats.length - 1; i >= 0; i--) if (unavailable.has(chats[i].id)) chats.splice(i, 1);
+  }
   return { ok: true, data: chats, status: r.status };
 }
 
@@ -126,6 +161,19 @@ export const createGroupChat = (names: string, title?: string, description?: str
 
 export const getChatDetails = (id: number) => call<Chat>({ method: 'GET', path: `${C}chats/${id}/` }, 'Failed to load chat');
 export const deleteChat = (id: number) => call<unknown>({ method: 'DELETE', path: `${C}chats/${id}/` }, 'Failed to delete chat');
+export async function startBot(botId: string): Promise<Result<{ status: string; chat_id: number; bot: Bot }>> {
+  const result = await call<{ status: string; chat_id: number; bot: Bot }>({ method: 'POST', path: `${C}bots/${encodeURIComponent(botId)}/start/` }, 'Failed to start bot');
+  if (result.ok) nav.chatAvailable(result.data.chat_id);
+  return result;
+}
+export const stopBot = (botId: string) =>
+  call<{ status: string; chat_id: number }>({ method: 'POST', path: `${C}bots/${encodeURIComponent(botId)}/stop/` }, 'Failed to stop bot');
+export const getBotWebAppLaunch = (botPk: number) =>
+  call<{ launch_url: string }>({ method: 'POST', path: `${C}bots/${botPk}/webapp/launch/` }, 'Failed to open bot WebApp');
+export const addBotToGroup = (chatId: number, botId: string) =>
+  call<unknown>({ method: 'POST', path: `${C}chats/${chatId}/bots/`, json: { bot_id: botId } }, 'Failed to add bot to group');
+export const removeBotFromGroup = (chatId: number, botPk: number) =>
+  call<unknown>({ method: 'DELETE', path: `${C}chats/${chatId}/bots/${botPk}/` }, 'Failed to remove bot from group');
 export const addParticipants = (id: number, usernames: string[]) => call<unknown>({ method: 'POST', path: `${C}chats/${id}/participants/`, json: { usernames } }, 'Failed to add participants');
 export const leaveOrRemove = (chatId: number, userId: number) => call<unknown>({ method: 'DELETE', path: `${C}chats/${chatId}/participants/${userId}/` }, 'Failed to remove participant');
 

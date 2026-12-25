@@ -1,10 +1,10 @@
 import type { Chat, Message, Reaction, User, WsEventMsg, WsState } from '../shared/types';
 import * as api from './api';
-import { openAddParticipantsDialog, openChatInfo } from './dialogs';
+import { openAddBotToGroupDialog, openAddParticipantsDialog, openChatInfo } from './dialogs';
 import { S, myId, nav } from './state';
 import { avatar, confirmDialog, contextMenu, h, icon, mediaSrc, nameColor, openModal, readFileBytes, toast, type MenuItem } from './ui';
 import { linkify } from './ui';
-import { call, groupCalls, joinGroupCall, startCallFromChat, startGroupCallFromChat } from './call';
+import { call, groupCalls, joinGroupCall, startBotCallFromChat, startCallFromChat, startGroupCallFromChat } from './call';
 import { attachmentKind, describeCallMessage, dayKeyOf, formatDayLabel, formatFileSize, formatLastSeen, formatMessageTime, messagePreview, parseIsoMillis, t } from './util';
 
 const TYPING_TTL = 5_000;
@@ -105,6 +105,17 @@ export class RoomView {
     void this.init();
   }
 
+  get chatType(): string | null {
+    return this.chat?.chat_type ?? null;
+  }
+
+  async removeUnavailableChat(): Promise<void> {
+    if (this.destroyed) return;
+    await nav.chatUnavailable(this.chatId);
+    if (this.destroyed) return;
+    nav.closeRoom();
+  }
+
   // ------------------------------------------------------------------ lifecycle
 
   private async init(): Promise<void> {
@@ -129,6 +140,10 @@ export class RoomView {
     // 2) then the server: its newest page is authoritative
     const [det, page] = await Promise.all([api.getChatDetails(this.chatId), api.getMessages(this.chatId, 50)]);
     if (this.destroyed) return;
+    if ((!det.ok && det.status === 404) || (!page.ok && page.status === 404)) {
+      await this.removeUnavailableChat();
+      return;
+    }
     if (det.ok) {
       this.chat = (det.data as any).chat ?? det.data;
       this.updateHeader();
@@ -200,6 +215,10 @@ export class RoomView {
     const before = this.nextBefore ?? this.minId();
     const r = await api.getMessages(this.chatId, 50, before);
     this.loadingOlder = false;
+    if (!r.ok && r.status === 404) {
+      await this.removeUnavailableChat();
+      return;
+    }
     if (this.destroyed || !r.ok) return;
     const prevH = this.msgsEl.scrollHeight;
     const prevTop = this.msgsEl.scrollTop;
@@ -214,6 +233,10 @@ export class RoomView {
   async refreshLatest(): Promise<void> {
     if (this.destroyed || !this.loadedOnce) return;
     const r = await api.getMessages(this.chatId, 50);
+    if (!r.ok && r.status === 404) {
+      await this.removeUnavailableChat();
+      return;
+    }
     if (this.destroyed || !r.ok) return;
     const fetched = r.data.messages ?? [];
     const ids = new Set(fetched.map((m) => m.id));
@@ -236,6 +259,10 @@ export class RoomView {
     this.serverOk = true;
     this.persist();
     const det = await api.getChatDetails(this.chatId);
+    if (!det.ok && det.status === 404) {
+      await this.removeUnavailableChat();
+      return;
+    }
     if (!this.destroyed && det.ok) {
       this.chat = (det.data as any).chat ?? det.data;
       this.updateHeader();
@@ -288,7 +315,18 @@ export class RoomView {
       }
       case 'message_read': {
         if (e.chat_id != null && e.chat_id !== this.chatId) return;
+        const botId = Number(e.bot_id);
+        if (Number.isFinite(botId) && botId > 0) {
+          for (const m of this.messages.values()) {
+            if (m.id <= Number(e.message_id) && !(m.bot_read_by ?? []).some((read) => read.bot_id === botId)) {
+              m.bot_read_by = [...(m.bot_read_by ?? []), { bot_id: botId }];
+            }
+          }
+          this.render(false);
+          break;
+        }
         const uid = Number(e.user_id);
+        if (!Number.isFinite(uid) || uid <= 0) break;
         for (const m of this.messages.values()) {
           if (m.id <= Number(e.message_id) && !(m.read_by ?? []).includes(uid)) m.read_by = [...(m.read_by ?? []), uid];
         }
@@ -335,16 +373,18 @@ export class RoomView {
   // ------------------------------------------------------------------ header
 
   private otherUser(): User | null {
+    if (this.chat?.chat_type === 'bot') return null;
     return this.chat?.participants?.find((p) => p.user?.id !== myId())?.user ?? null;
   }
 
   private updateHeader(): void {
     const c = this.chat;
     const isGroup = c?.chat_type === 'group';
+    const isBot = c?.chat_type === 'bot';
     const other = this.otherUser();
-    const title = c ? (isGroup ? c.title || this.title : other?.username || this.title) : this.title;
+    const title = c ? (isBot ? c.bot?.name || c.title || this.title : isGroup ? c.title || this.title : other?.username || this.title) : this.title;
     this.titleEl.textContent = title;
-    this.avatarHost.replaceChildren(avatar(isGroup ? c?.avatar : other?.avatar, title, 40, isGroup ? null : other?.is_online));
+    this.avatarHost.replaceChildren(avatar(isBot ? c?.bot?.avatar : isGroup ? c?.avatar : other?.avatar, title, 40, isGroup || isBot ? null : other?.is_online));
     let sub = '';
     let typing = false;
     if (this.typing.size > 0) {
@@ -353,13 +393,20 @@ export class RoomView {
       sub = isGroup && names.length ? `${names.join(', ')} ${t('typing')}` : t('typing');
     } else if (this.wsState !== 'connected' && this.wsState !== 'connecting') {
       sub = t('reconnecting');
-    } else if (isGroup) sub = t('members', c?.participants?.length ?? 0);
+    } else if (isBot) sub = c?.bot?.description || '';
+    else if (isGroup) sub = t('members', c?.participants?.length ?? 0);
     else if (other) sub = other.is_online ? t('online') : formatLastSeen(other.last_online);
     this.callHost.replaceChildren();
-    if (c && !isGroup && other) {
+    if (c && !isGroup && !isBot && other) {
       this.callHost.append(
         h('button', { class: 'icon-btn', type: 'button', title: t('voiceCall'), onclick: (e: Event) => (e.stopPropagation(), startCallFromChat(this.chatId, other, false)) }, icon('call', 20)),
         h('button', { class: 'icon-btn', type: 'button', title: t('videoCall'), onclick: (e: Event) => (e.stopPropagation(), startCallFromChat(this.chatId, other, true)) }, icon('videocam', 22)),
+      );
+    }
+    if (c && isBot && c.bot) {
+      const bot = c.bot;
+      this.callHost.append(
+        h('button', { class: 'icon-btn', type: 'button', title: t('voiceCall'), onclick: (e: Event) => (e.stopPropagation(), startBotCallFromChat(this.chatId, bot)) }, icon('call', 20)),
       );
     }
     if (c && isGroup) {
@@ -375,7 +422,10 @@ export class RoomView {
   }
 
   private groupUsers(): User[] {
-    return (this.chat?.participants ?? []).map((p) => p.user).filter((u): u is User => !!u);
+    const users = (this.chat?.participants ?? []).map((p) => p.user).filter((u): u is User => !!u);
+    // Bots in a group call show up with the negative id -bot.id: seed their names so the call UI can label them
+    const bots = (this.chat?.bots ?? []).map((b) => ({ id: -b.id, username: b.name, avatar: b.avatar ?? null }) as User);
+    return [...users, ...bots];
   }
 
   /** "Call in progress · Join" for group chats (fed by call_group_state and GET /call/api/active/). */
@@ -406,6 +456,10 @@ export class RoomView {
 
   private async showInfo(): Promise<void> {
     const det = await api.getChatDetails(this.chatId);
+    if (!det.ok && det.status === 404) {
+      await this.removeUnavailableChat();
+      return;
+    }
     if (det.ok) this.chat = (det.data as any).chat ?? det.data;
     if (!this.chat) return;
     const chat = this.chat;
@@ -413,10 +467,16 @@ export class RoomView {
       chat,
       other: this.otherUser(),
       onAdd: () => openAddParticipantsDialog(chat, () => void this.refreshLatest()),
+      onAddBot: () => openAddBotToGroupDialog(chat, () => void this.reloadChatDetails()),
       onRemove: async (uid) => {
         const r = await api.leaveOrRemove(chat.id, uid);
         if (!r.ok) toast(r.message, 'error');
         else void this.refreshLatest();
+      },
+      onRemoveBot: async (botPk) => {
+        const r = await api.removeBotFromGroup(chat.id, botPk);
+        if (!r.ok) toast(r.message, 'error');
+        else void this.reloadChatDetails();
       },
       onLeave: async () => {
         const r = await api.leaveOrRemove(chat.id, myId());
@@ -427,7 +487,38 @@ export class RoomView {
         nav.closeRoom();
         nav.reloadChats();
       },
+      onStopBot: () => void this.stopBot(),
+      onOpenWebApp: () => void this.openBotWebApp(),
     });
+  }
+
+  private async reloadChatDetails(): Promise<void> {
+    const det = await api.getChatDetails(this.chatId);
+    if (!det.ok && det.status === 404) {
+      await this.removeUnavailableChat();
+      return;
+    }
+    if (!det.ok) return toast(det.message, 'error');
+    this.chat = (det.data as any).chat ?? det.data;
+    this.updateHeader();
+  }
+
+  private async stopBot(): Promise<void> {
+    const botId = this.chat?.bot?.bot_id;
+    if (!botId) return;
+    if (!(await confirmDialog(t('confirmStopBot', this.chat?.bot?.name ?? botId), t('stopBot')))) return;
+    const r = await api.stopBot(botId);
+    if (!r.ok) return toast(r.message, 'error');
+    nav.closeRoom();
+    nav.reloadChats();
+  }
+
+  private async openBotWebApp(): Promise<void> {
+    const botPk = this.chat?.bot?.id;
+    if (!botPk) return;
+    const r = await api.getBotWebAppLaunch(botPk);
+    if (!r.ok) return toast(r.message, 'error');
+    await window.dt.openExternal(r.data.launch_url);
   }
 
   // ------------------------------------------------------------------ rendering
@@ -439,7 +530,7 @@ export class RoomView {
 
   private signature(m: Message): string {
     const reacts = (m.reactions ?? []).map((r) => `${r.emoji}${r.user_id}`).sort().join(',');
-    return [m.id, m.text, m.is_edited, m.is_deleted, m.attachment, m.reply_to, m.reply_deleted, reacts, (m.read_by ?? []).length].join('|');
+    return [m.id, m.text, m.is_edited, m.is_deleted, m.attachment, m.reply_to, m.reply_deleted, reacts, (m.read_by ?? []).length, (m.bot_read_by ?? []).length].join('|');
   }
 
   private render(scrollBottom: boolean): void {
@@ -448,7 +539,7 @@ export class RoomView {
     if (this.hasMore) wanted.push({ key: 'older', sig: 'o', build: () => h('div', { class: 'loading-row' }, t('loading')) });
     if (list.length === 0 && this.loadedOnce) wanted.push({ key: 'empty', sig: 'e', build: () => h('div', { class: 'empty' }, t('noMessages')) });
     let lastDay = '';
-    const showSender = this.chat?.chat_type === 'group';
+    const showSender = this.chat?.chat_type === 'group' || this.chat?.chat_type === 'bot';
     for (const m of list) {
       const ms = parseIsoMillis(m.created_at);
       const dk = ms != null ? dayKeyOf(ms) : '';
@@ -496,7 +587,8 @@ export class RoomView {
     const mine = m.sender?.id === myId();
     const kind = attachmentKind(m);
     const bubble = h('div', { class: 'bubble' });
-    if (showSender && !mine && m.sender) bubble.append(h('div', { class: 'sender', style: { color: nameColor(m.sender.username) } }, m.sender.username));
+    const senderName = m.sender_bot?.name ?? m.sender?.username;
+    if (showSender && !mine && senderName) bubble.append(h('div', { class: 'sender', style: { color: nameColor(senderName) } }, senderName));
 
     if (m.reply_to != null) {
       const orig = this.messages.get(m.reply_to);
@@ -504,7 +596,7 @@ export class RoomView {
         h(
           'div',
           { class: 'quote', onclick: () => this.scrollTo(m.reply_to!) },
-          h('div', { class: 'qn' }, orig?.sender?.username ?? '…'),
+          h('div', { class: 'qn' }, orig?.sender_bot?.name ?? orig?.sender?.username ?? '…'),
           h('div', { class: 'ellipsis' }, orig ? messagePreview(orig) : '…'),
         ),
       );
@@ -554,7 +646,7 @@ export class RoomView {
       );
     }
 
-    const read = mine && (m.read_by ?? []).some((id) => id !== myId());
+    const read = mine && ((m.read_by ?? []).some((id) => id !== myId()) || (m.bot_read_by?.length ?? 0) > 0);
     bubble.append(
       h(
         'div',
@@ -648,7 +740,7 @@ export class RoomView {
     this.ctxHost.replaceChildren();
     let content: HTMLElement | null = null;
     if (this.editing) content = h('div', { class: 'grow' }, h('div', { class: 'accent strong small' }, t('editingMessage')), h('div', { class: 'ellipsis small muted' }, messagePreview(this.editing)));
-    else if (this.replyTo) content = h('div', { class: 'grow' }, h('div', { class: 'accent strong small' }, t('replyingTo', this.replyTo.sender?.username ?? '')), h('div', { class: 'ellipsis small muted' }, messagePreview(this.replyTo)));
+    else if (this.replyTo) content = h('div', { class: 'grow' }, h('div', { class: 'accent strong small' }, t('replyingTo', this.replyTo.sender_bot?.name ?? this.replyTo.sender?.username ?? '')), h('div', { class: 'ellipsis small muted' }, messagePreview(this.replyTo)));
     else if (this.pending) content = h('div', { class: 'grow' }, h('div', { class: 'accent strong small' }, this.pending.file.name), h('div', { class: 'small muted' }, formatFileSize(this.pending.file.size)));
     if (!content) return;
     this.ctxHost.append(h('div', { class: 'ctx-bar' }, icon(this.editing ? 'edit' : this.pending ? 'attach' : 'reply', 18), content, h('button', { class: 'icon-btn', type: 'button', onclick: () => this.clearContext() }, icon('close', 18))));

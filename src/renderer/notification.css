@@ -1,0 +1,86 @@
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: #f8fafc;
+  background: #101827;
+}
+* { box-sizing: border-box; }
+html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+body { background: transparent; }
+#card {
+  height: 100%;
+  padding: 14px;
+  border: 1px solid rgba(255, 255, 255, .16);
+  border-radius: 12px;
+  background: #101827;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .38);
+}
+header { display: flex; align-items: flex-start; gap: 8px; }
+#open-chat {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+#chat-title, #sender { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chat-title { font-size: 14px; }
+#sender { margin-top: 2px; color: #a3b1c6; font-size: 12px; }
+#dismiss {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #a3b1c6;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+#dismiss:hover, #open-chat:hover { color: #4ea8ff; }
+#preview {
+  height: 36px;
+  margin: 8px 0;
+  overflow: hidden;
+  color: #e2e8f0;
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+#reply-form { display: flex; gap: 8px; }
+#reply-text {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, .16);
+  border-radius: 8px;
+  outline: none;
+  background: #182337;
+  color: inherit;
+}
+#reply-text:focus { border-color: #4ea8ff; }
+#reply, #mark-read {
+  height: 34px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 8px;
+  background: #2879c7;
+  color: #fff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#reply:disabled { opacity: .6; cursor: default; }
+#mark-read {
+  height: 28px;
+  margin-top: 5px;
+  padding: 0 4px;
+  background: transparent;
+  color: #9abce0;
+}
+#error { min-height: 14px; margin: 0; color: #ff8a8a; font-size: 11px; }

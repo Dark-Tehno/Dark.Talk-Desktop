@@ -29,6 +29,16 @@ await build({
 
 await build({
   ...common,
+  entryPoints: ['src/preload/notification-preload.ts'],
+  platform: 'node',
+  target: 'node22',
+  format: 'cjs',
+  outfile: 'dist/notification-preload.js',
+  external: ['electron'],
+});
+
+await build({
+  ...common,
   entryPoints: ['src/renderer/app.ts'],
   platform: 'browser',
   target: 'es2022',
@@ -36,6 +46,18 @@ await build({
   outfile: 'dist/renderer.js',
 });
 
+await build({
+  ...common,
+  entryPoints: ['src/renderer/notification.ts'],
+  platform: 'browser',
+  target: 'es2022',
+  format: 'iife',
+  outfile: 'dist/notification.js',
+});
+
 fs.copyFileSync('src/renderer/index.html', 'dist/index.html');
 fs.copyFileSync('src/renderer/styles.css', 'dist/styles.css');
+fs.copyFileSync('src/renderer/notification.html', 'dist/notification.html');
+fs.copyFileSync('src/renderer/notification.css', 'dist/notification.css');
+fs.copyFileSync('build/icon.ico', 'dist/tray.ico');
 console.log('build ok');

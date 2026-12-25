@@ -16,6 +16,7 @@ export interface Persisted {
   appTheme?: string;
   reactionEmojis?: string;
   mediaCacheLimitMb?: number;
+  backgroundEnabled?: boolean;
 }
 
 export const DEFAULT_DOMAIN = 'vsp210.ru';
@@ -82,6 +83,15 @@ export class Store {
   /** 0 = unlimited */
   get mediaCacheLimitMb(): number {
     return this.data.mediaCacheLimitMb ?? 500;
+  }
+
+  get backgroundEnabled(): boolean {
+    return this.data.backgroundEnabled ?? false;
+  }
+
+  setBackgroundEnabled(enabled: boolean): void {
+    this.data.backgroundEnabled = enabled;
+    this.flush();
   }
 
   get token(): string | null {

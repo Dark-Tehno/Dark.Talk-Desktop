@@ -1,10 +1,10 @@
-import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, powerMonitor, protocol, session, shell } from 'electron';
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeImage, powerMonitor, protocol, screen, session, shell, Tray } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import path from 'node:path';
-import type { ApiRequest, SessionInfo, SettingsPatch } from '../shared/types';
+import type { ApiRequest, Message, NotificationActionPayload, NotificationPayload, SessionInfo, SettingsPatch } from '../shared/types';
 import { addAuthHeaders, apiRequest, resolveUrl, toPublic, userAgent } from './net';
 import { DataCache, MediaCache } from './cache';
 import { Store } from './store';
@@ -22,6 +22,22 @@ let ws: WsManager;
 let cache: DataCache;
 let media: MediaCache;
 let pendingScreenId: string | null = null;
+let refreshOnlineHeartbeat: (() => void) | null = null;
+let tray: Tray | null = null;
+let quitting = false;
+
+interface ToastEntry {
+  window: BrowserWindow;
+  payload: NotificationPayload;
+  timer: NodeJS.Timeout | null;
+  paused: boolean;
+}
+
+const toastWindows = new Map<string, ToastEntry>();
+const TOAST_WIDTH = 380;
+const TOAST_HEIGHT = 210;
+const TOAST_GAP = 10;
+const TOAST_LIFETIME_MS = 9000;
 
 function send(channel: string, payload?: unknown): void {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -59,9 +75,187 @@ function createWindow(): void {
       if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     }
   });
+  win.on('close', (event) => {
+    if (store?.backgroundEnabled && !quitting) {
+      event.preventDefault();
+      win?.hide();
+    }
+  });
   win.on('closed', () => {
     win = null;
   });
+}
+
+function showMainWindow(): void {
+  if (!win || win.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+}
+
+function sendToMainWhenReady(channel: string, payload: unknown): void {
+  const target = win;
+  if (!target || target.isDestroyed()) return;
+  const deliver = (): void => {
+    if (!target.isDestroyed()) target.webContents.send(channel, payload);
+  };
+  if (target.webContents.isLoading()) target.webContents.once('did-finish-load', deliver);
+  else deliver();
+}
+
+function setAutoLaunch(enabled: boolean): void {
+  if (process.platform !== 'win32') throw new Error('Background startup is supported on Windows only');
+  const executablePath = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
+  const args = ['--background'];
+  app.setLoginItemSettings({ openAtLogin: enabled, path: executablePath, args });
+  if (app.getLoginItemSettings({ path: executablePath, args }).openAtLogin !== enabled) {
+    throw new Error('Windows did not apply the startup setting');
+  }
+}
+
+function disableBackgroundMode(): void {
+  try {
+    setAutoLaunch(false);
+    store.setBackgroundEnabled(false);
+    tray?.destroy();
+    tray = null;
+    showMainWindow();
+  } catch (error) {
+    console.error('Unable to disable background mode:', error);
+    dialog.showErrorBox('Dark.Talk', (error as Error).message);
+  }
+}
+
+function createTray(): void {
+  if (tray || process.platform !== 'win32' || !store?.backgroundEnabled) return;
+  const iconPath = path.join(__dirname, 'tray.ico');
+  const icon = nativeImage.createFromPath(iconPath);
+  if (icon.isEmpty()) {
+    console.error(`Unable to load tray icon: ${iconPath}`);
+    return;
+  }
+  tray = new Tray(icon);
+  tray.setToolTip('Dark.Talk');
+  const english = /^en/i.test(store.userLanguage);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: english ? 'Open Dark.Talk' : 'Открыть Dark.Talk', click: showMainWindow },
+    { label: english ? 'Disable background mode' : 'Отключить фоновый режим', click: disableBackgroundMode },
+    { type: 'separator' },
+    { label: english ? 'Exit' : 'Выйти', click: () => app.quit() },
+  ]));
+  tray.on('click', showMainWindow);
+}
+
+function relayoutToastWindows(): void {
+  const area = screen.getPrimaryDisplay().workArea;
+  const entries = [...toastWindows.values()].reverse();
+  entries.forEach((entry, index) => {
+    if (entry.window.isDestroyed()) return;
+    const x = area.x + area.width - TOAST_WIDTH - 16;
+    const y = area.y + area.height - TOAST_HEIGHT - 16 - index * (TOAST_HEIGHT + TOAST_GAP);
+    entry.window.setPosition(x, Math.max(area.y + 8, y), false);
+  });
+}
+
+function scheduleToastClose(entry: ToastEntry): void {
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = null;
+  if (!entry.paused) entry.timer = setTimeout(() => entry.window.close(), TOAST_LIFETIME_MS);
+}
+
+function closeToastWindows(): void {
+  for (const entry of toastWindows.values()) entry.window.close();
+}
+
+function showMessageNotification(message: Message): void {
+  if (message.is_deleted || message.message_type === 'system' || message.sender?.id === store.userId) return;
+  if (win && !win.isDestroyed() && win.isVisible() && win.isFocused()) return;
+
+  const chat = cache.getChats().find((item) => item.id === message.chat_id);
+  const english = /^en/i.test(store.userLanguage);
+  const other = chat?.participants?.find((participant) => participant.user?.id !== store.userId)?.user;
+  const title = chat?.chat_type === 'bot'
+    ? chat.bot?.name || chat.title
+    : chat?.chat_type === 'group'
+      ? chat.title
+      : other?.username || chat?.title;
+  const sender = message.sender_bot?.name || message.sender?.username || (english ? 'New message' : 'Новое сообщение');
+  const preview = message.text?.trim()
+    || (message.message_type === 'image' ? (english ? 'Photo' : 'Фото')
+      : message.message_type === 'voice_message' ? (english ? 'Voice message' : 'Голосовое сообщение')
+        : message.attachment_name || (english ? 'File' : 'Файл'));
+  const payload: NotificationPayload = {
+    id: `${message.chat_id}:${message.id}`,
+    chatId: message.chat_id,
+    messageId: message.id,
+    language: english ? 'en' : 'ru',
+    title: title || (english ? `Chat #${message.chat_id}` : `Чат #${message.chat_id}`),
+    sender,
+    preview,
+    labels: english
+      ? { reply: 'Reply', markRead: 'Mark as read', placeholder: 'Write a reply…', close: 'Close', sending: 'Sending…' }
+      : { reply: 'Ответить', markRead: 'Прочитано', placeholder: 'Написать ответ…', close: 'Закрыть', sending: 'Отправка…' },
+  };
+
+  if (toastWindows.size >= 3) {
+    const oldest = toastWindows.values().next().value as ToastEntry | undefined;
+    if (oldest) {
+      if (oldest.timer) clearTimeout(oldest.timer);
+      toastWindows.delete(oldest.payload.id);
+      oldest.window.close();
+    }
+  }
+
+  const notificationWindow = new BrowserWindow({
+    width: TOAST_WIDTH,
+    height: TOAST_HEIGHT,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    show: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    backgroundColor: '#101827',
+    webPreferences: {
+      preload: path.join(__dirname, 'notification-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+  const entry: ToastEntry = { window: notificationWindow, payload, timer: null, paused: false };
+  toastWindows.set(payload.id, entry);
+  notificationWindow.setAlwaysOnTop(true);
+  notificationWindow.once('closed', () => {
+    if (entry.timer) clearTimeout(entry.timer);
+    toastWindows.delete(payload.id);
+    relayoutToastWindows();
+  });
+  notificationWindow.webContents.once('did-finish-load', () => {
+    notificationWindow.webContents.send('notification:message', payload);
+    notificationWindow.showInactive();
+    scheduleToastClose(entry);
+    relayoutToastWindows();
+  });
+  void notificationWindow.loadFile(path.join(__dirname, 'notification.html')).catch((error: unknown) => {
+    console.error('Unable to load message notification:', error);
+    notificationWindow.close();
+  });
+}
+
+function isToastSender(sender: Electron.WebContents, payload: NotificationActionPayload): ToastEntry | null {
+  const entry = toastWindows.get(payload.id);
+  return entry && entry.window.webContents.id === sender.id
+    && entry.payload.chatId === payload.chatId
+    && entry.payload.messageId === payload.messageId
+    ? entry
+    : null;
 }
 
 function showUpdateMessage(options: Electron.MessageBoxOptions): Promise<Electron.MessageBoxReturnValue> {
@@ -190,16 +384,45 @@ function registerMediaProtocol(): void {
 }
 
 function registerIpc(): void {
+  let onlineTimer: ReturnType<typeof setTimeout> | null = null;
+  let onlineRequestPending = false;
+  const stopOnlineHeartbeat = (): void => {
+    if (onlineTimer) clearTimeout(onlineTimer);
+    onlineTimer = null;
+  };
   const wipeLocalData = (): void => {
     cache.clear();
     void media.clear();
   };
   const handleUnauthorized = (): void => {
+    stopOnlineHeartbeat();
     wipeLocalData();
+    closeToastWindows();
     store.clearAuth();
     ws.disconnectAll();
     send('auth:cleared');
   };
+  const scheduleOnlineHeartbeat = (): void => {
+    stopOnlineHeartbeat();
+    if (!store.token) return;
+    onlineTimer = setTimeout(() => void updateOnlineHeartbeat(), 3 * 60 * 1000);
+  };
+  const updateOnlineHeartbeat = async (): Promise<void> => {
+    if (!store.token || onlineRequestPending) return;
+    onlineRequestPending = true;
+    try {
+      const result = await apiRequest(store, { method: 'POST', path: 'account/api/set-online/' }, handleUnauthorized);
+      if (!result.ok) console.warn('Unable to update online status:', result.networkError ?? `HTTP ${result.status}`);
+    } finally {
+      onlineRequestPending = false;
+      scheduleOnlineHeartbeat();
+    }
+  };
+  const startOnlineHeartbeat = (): void => {
+    stopOnlineHeartbeat();
+    if (store.token) void updateOnlineHeartbeat();
+  };
+  refreshOnlineHeartbeat = startOnlineHeartbeat;
 
   ipcMain.handle('settings:get', () => toPublic(store));
 
@@ -211,6 +434,7 @@ function registerIpc(): void {
     if (limitBefore !== store.mediaCacheLimitMb) void media.evict();
     if (domainBefore !== store.serverDomain) {
       // another server = other accounts and chats: never mix their data
+      closeToastWindows();
       cache.clear();
       void media.clear();
     }
@@ -218,24 +442,101 @@ function registerIpc(): void {
     if (before !== after && store.token) {
       ws.disconnectAll();
       ws.connectChats();
+      startOnlineHeartbeat();
     }
     return toPublic(store);
   });
 
   ipcMain.handle('auth:setSession', (_e, s: SessionInfo) => {
+    closeToastWindows();
     store.setSession(s);
     ws.connectChats();
+    startOnlineHeartbeat();
     return toPublic(store);
   });
 
   ipcMain.handle('auth:clear', () => {
+    stopOnlineHeartbeat();
     wipeLocalData();
+    closeToastWindows();
     ws.disconnectAll();
     store.clearAuth();
     return toPublic(store);
   });
 
   ipcMain.handle('api:request', (_e, req: ApiRequest) => apiRequest(store, req, handleUnauthorized));
+
+  ipcMain.handle('background:enable', () => {
+    try {
+      setAutoLaunch(true);
+      store.setBackgroundEnabled(true);
+      createTray();
+      return { ok: true };
+    } catch (error) {
+      console.error('Unable to enable background mode:', error);
+      try {
+        setAutoLaunch(false);
+      } catch (resetError) {
+        console.error('Unable to roll back background startup:', resetError);
+      }
+      store.setBackgroundEnabled(false);
+      tray?.destroy();
+      tray = null;
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+
+  ipcMain.handle('notification:reply', async (event, value: unknown) => {
+    const payload = value as (NotificationActionPayload & { text?: unknown }) | null;
+    if (!payload || !isToastSender(event.sender, payload)) return { ok: false, error: 'Invalid notification action' };
+    const text = typeof payload.text === 'string' ? payload.text.trim() : '';
+    if (!text || text.length > 4096) return { ok: false, error: 'Message must contain 1–4096 characters' };
+    const result = await apiRequest(
+      store,
+      {
+        method: 'POST',
+        path: 'chat/api/messages/create/',
+        json: { chat_id: payload.chatId, text, message_type: 'text', reply_to: payload.messageId },
+      },
+      handleUnauthorized,
+    );
+    return result.ok
+      ? { ok: true }
+      : { ok: false, error: result.networkError ?? `HTTP ${result.status}` };
+  });
+
+  ipcMain.handle('notification:mark-read', async (event, value: unknown) => {
+    const payload = value as NotificationActionPayload | null;
+    if (!payload || !isToastSender(event.sender, payload)) return { ok: false, error: 'Invalid notification action' };
+    const result = await apiRequest(
+      store,
+      { method: 'POST', path: `chat/api/messages/read/${payload.messageId}/` },
+      handleUnauthorized,
+    );
+    return result.ok
+      ? { ok: true }
+      : { ok: false, error: result.networkError ?? `HTTP ${result.status}` };
+  });
+
+  ipcMain.handle('notification:open-chat', (event, value: unknown) => {
+    const payload = value as NotificationActionPayload | null;
+    if (!payload || !isToastSender(event.sender, payload)) return { ok: false, error: 'Invalid notification action' };
+    showMainWindow();
+    sendToMainWhenReady('notification:open-chat', payload.chatId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('notification:dismiss', (event) => {
+    const entry = [...toastWindows.values()].find((item) => item.window.webContents.id === event.sender.id);
+    entry?.window.close();
+  });
+
+  ipcMain.on('notification:set-paused', (event, paused: unknown) => {
+    const entry = [...toastWindows.values()].find((item) => item.window.webContents.id === event.sender.id);
+    if (!entry) return;
+    entry.paused = paused === true;
+    scheduleToastClose(entry);
+  });
 
   ipcMain.handle('ws:connectChats', () => ws.connectChats());
   ipcMain.handle('ws:enterRoom', (_e, chatId: number) => ws.enterRoom(chatId));
@@ -279,6 +580,7 @@ function registerIpc(): void {
   ipcMain.handle('cache:saveChats', (_e, chats) => cache.setChats(chats));
   ipcMain.handle('cache:messages', (_e, chatId: number) => cache.getMessages(chatId));
   ipcMain.handle('cache:saveMessages', (_e, chatId: number, list) => cache.setMessages(chatId, list));
+  ipcMain.handle('cache:removeChat', (_e, chatId: number) => cache.removeChat(chatId));
   ipcMain.handle('cache:sizes', async () => ({ data: cache.sizeBytes(), media: await media.size() }));
   ipcMain.handle('cache:clearData', () => cache.clear());
   ipcMain.handle('cache:clearMedia', async () => {
@@ -291,16 +593,16 @@ function registerIpc(): void {
   ipcMain.handle('app:openExternal', async (_e, url: string) => {
     if (/^https?:\/\//i.test(url)) await shell.openExternal(url);
   });
+
+  if (store.token) startOnlineHeartbeat();
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.focus();
-    }
+  app.on('second-instance', (_event, commandLine) => {
+    if (commandLine.includes('--background')) return;
+    void app.whenReady().then(showMainWindow);
   });
 
   app.whenReady().then(() => {
@@ -310,7 +612,10 @@ if (!app.requestSingleInstanceLock()) {
     store = new Store();
     cache = new DataCache(() => store.userId);
     media = new MediaCache(() => store.mediaCacheLimitMb * 1024 * 1024);
-    ws = new WsManager(store, send, (ev) => cache.applyEvent(ev));
+    ws = new WsManager(store, send, (ev) => {
+      cache.applyEvent(ev);
+      if (ev.type === 'message_created' && ev.message) showMessageNotification(ev.message as Message);
+    });
 
     // Microphone / camera (calls, voice messages), screen capture and notifications – only for our own UI.
     const allowed = new Set(['media', 'display-capture', 'notifications']);
@@ -333,22 +638,35 @@ if (!app.requestSingleInstanceLock()) {
       { useSystemPicker: false },
     );
 
-    powerMonitor.on('resume', () => setTimeout(() => ws.reconnectAll(), 2000));
+    powerMonitor.on('resume', () => setTimeout(() => {
+      ws.reconnectAll();
+      refreshOnlineHeartbeat?.();
+    }, 2000));
 
     registerMediaProtocol();
     registerIpc();
-    createWindow();
+    createTray();
+    const backgroundLaunch = process.argv.includes('--background') && store.backgroundEnabled && !!store.token;
+    if (!backgroundLaunch) createWindow();
     setupAutoUpdates();
     if (store.token) ws.connectChats();
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      showMainWindow();
     });
   });
 
-  app.on('before-quit', () => cache?.flushSync());
+  app.on('before-quit', () => {
+    quitting = true;
+    cache?.flushSync();
+    ws?.disconnectAll();
+    closeToastWindows();
+    tray?.destroy();
+    tray = null;
+  });
 
   app.on('window-all-closed', () => {
+    if (store?.backgroundEnabled) return;
     ws?.disconnectAll();
     if (process.platform !== 'darwin') app.quit();
   });
